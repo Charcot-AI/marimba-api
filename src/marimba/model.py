@@ -12,6 +12,8 @@ from threading import RLock
 from time import perf_counter
 from typing import Any, Literal
 
+import numpy as np
+
 from .audio import SAMPLE_RATE, AudioArray, Mask, decode_audio, right_aligned_window
 from .calibration import Calibration, fit_platt
 from .capabilities import DEFAULT_CAPABILITIES, Capability
@@ -20,6 +22,7 @@ from .pii import PIIDetector
 from .questions import Question, UnsupportedQuestion
 from .runtime import RuntimeInfo, select_backend, synchronize
 from .stream import Stream
+from .two_clip import Embeddings, TwoClipReadout, clip_audio
 from .windows import (
     MAX_DECODER_SECONDS,
     PAIR_LAYOUTS,
@@ -131,6 +134,41 @@ class Marimba:
         windows = [assemble_pair(task, reference, segment) for reference, segment in pairs]
         rows = self.decide_windows(windows, [question], batched=batched, batch_size=batch_size)
         return [row[0] for row in rows]
+
+    @property
+    def two_clip(self) -> TwoClipReadout | None:
+        """The optional two-clip same-speaker readout, when the loaded weights include it."""
+        return None
+
+    def _embed_clip_batch(self, clips: Sequence[AudioArray]) -> Embeddings:
+        raise UnsupportedQuestion("This model has no two-clip same-speaker readout")
+
+    def embed_clips(self, clips: Sequence[Any], *, batch_size: int = 32) -> Embeddings:
+        """One two-clip embedding per four-second 16 kHz clip, each clip encoded on its own.
+
+        Embeddings can be kept and scored with :meth:`score_clip_pairs` against any later
+        clip, so a reference clip is encoded once.
+        """
+        readout = self.two_clip
+        if readout is None:
+            raise UnsupportedQuestion("This model has no two-clip same-speaker readout")
+        if batch_size <= 0:
+            raise ValueError("batch_size must be positive")
+        arrays = [clip_audio(clip) for clip in clips]
+        rows = [
+            readout.embeddings(self._embed_clip_batch(arrays[start : start + batch_size]))
+            for start in range(0, len(arrays), batch_size)
+        ]
+        if not rows:
+            return np.zeros((0, readout.embedding_size), dtype=np.float32)
+        return np.concatenate(rows)
+
+    def score_clip_pairs(self, embeddings: Any, pairs: Sequence[tuple[int, int]]) -> Any:
+        """Same-speaker probability of each ``(i, j)`` pair of rows of ``embeddings``."""
+        readout = self.two_clip
+        if readout is None:
+            raise UnsupportedQuestion("This model has no two-clip same-speaker readout")
+        return readout.score_indexed(embeddings, np.asarray(pairs, dtype=np.int64).reshape(-1, 2))
 
     def decide_snapshot(
         self, snapshot: WindowSnapshot, questions: Sequence[Question]

@@ -225,3 +225,33 @@ def test_rows_of_a_batch_stay_on_the_device_and_share_one_head_pass(engine) -> N
     assert calls[1:] == [(3, 16000, "question")]
     with pytest.raises(ValueError, match="read-only"):
         encoded[0].features[9][0, 0] = 1.0
+
+
+def test_clip_embeddings_match_one_clip_per_pass(engine) -> None:
+    rng = np.random.default_rng(4)
+    clips = [(0.1 * rng.standard_normal(64000)).astype(np.float32) for _ in range(3)]
+    tower = engine.thinker.audio_tower
+    expected = []
+    for clip in clips:
+        frames = []
+        handle = tower.layers[5].register_forward_hook(
+            lambda _module, _args, output, frames=frames: frames.append(output[0])
+        )
+        try:
+            engine.encode(clip)
+        finally:
+            handle.remove()
+        native = frames[0].reshape(-1, frames[0].shape[-1]).half().float()
+        expected.append((native.sum(dim=0) / len(native)).numpy())
+    batched = engine.embed_clips(clips, 6)
+    assert batched.shape == (3, 32) and batched.dtype == np.float32
+    np.testing.assert_allclose(batched, np.stack(expected), atol=2e-3, rtol=2e-3)
+    # Clips are encoded on their own: a clip's embedding does not depend on its batch.
+    np.testing.assert_allclose(engine.embed_clips(clips[1:2], 6)[0], batched[1], atol=2e-3)
+    np.testing.assert_allclose(engine.embed_clips(clips[::-1], 6)[2], batched[0], atol=1e-5)
+    # Clips the batched pass cannot share fall back to one pass each.
+    odd = engine.embed_clips([clips[0], clips[1][:48000]], 6)
+    np.testing.assert_allclose(odd[0], expected[0], atol=1e-6)
+    assert engine.embed_clips([], 6).shape == (0, 32)
+    with pytest.raises(ValueError, match="layer"):
+        engine.embed_clips(clips, 19)

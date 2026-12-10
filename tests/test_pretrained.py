@@ -7,13 +7,20 @@ from threading import Event
 
 import numpy as np
 import pytest
+from huggingface_hub.errors import EntryNotFoundError
 
 from marimba import Calibration, Marimba, Question, RuntimeInfo, UnsupportedQuestion, WindowSnapshot
 from marimba.audio import right_aligned_window
 from marimba.lexical import exact_fraction, normalize
 from marimba.pretrained import PretrainedMarimba
 from marimba.readout import pool_layer, predict_readout
-from marimba.weights import DEFAULT_MODEL_REVISION, ENCODER_REPO, ENCODER_REVISION, load_manifest
+from marimba.weights import (
+    DEFAULT_MODEL_REVISION,
+    ENCODER_REPO,
+    ENCODER_REVISION,
+    TWO_CLIP_CONFIG,
+    load_manifest,
+)
 
 
 class StubEngine:
@@ -675,6 +682,8 @@ def test_manifest_integrity(tmp_path, monkeypatch):
     revisions = []
 
     def download(repo, name, revision):
+        if name == TWO_CLIP_CONFIG:
+            raise EntryNotFoundError(name)
         revisions.append(revision)
         return str(config if name == "config.json" else artifact)
 

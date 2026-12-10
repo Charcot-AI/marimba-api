@@ -8,6 +8,8 @@ from pathlib import Path
 from time import perf_counter
 from typing import Any
 
+import numpy as np
+
 from ._diarization import TASKS
 from .audio import SAMPLE_RATE, AudioArray, Mask
 from .capabilities import Capability
@@ -19,6 +21,7 @@ from .pii import PIIDetector
 from .questions import Question, UnsupportedQuestion, matches_template
 from .readout import sigmoid
 from .runtime import RuntimeInfo, select_backend, synchronize
+from .two_clip import Embeddings, TwoClipReadout
 from .weights import load_manifest
 from .windows import EncodedWindow, WindowSnapshot, decoder_snapshot
 
@@ -112,6 +115,16 @@ class PretrainedMarimba(Marimba):
     @property
     def capabilities(self) -> dict[str, Capability]:
         return dict(self._capabilities)
+
+    @property
+    def two_clip(self) -> TwoClipReadout | None:
+        return getattr(self._engine, "two_clip", None)
+
+    def _embed_clip_batch(self, clips: Sequence[AudioArray]) -> Embeddings:
+        readout = self.two_clip
+        assert readout is not None
+        with self._encoder_lock:
+            return np.asarray(self._engine.embed_clips(clips, readout.layer), dtype=np.float32)
 
     def _validate(self, questions: Sequence[Question]) -> None:
         for question in questions:
