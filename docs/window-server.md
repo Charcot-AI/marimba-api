@@ -136,6 +136,49 @@ cat pair_0.pcm pair_1.pcm pair_2.pcm | curl -sS http://127.0.0.1:8000/v1/pairs \
   --data-binary @-
 ```
 
+## `POST /v1/clips`
+
+Encodes four-second clips for the optional two-clip same-speaker readout and returns one
+embedding per clip. Each clip is encoded on its own, so a caller can keep a reference
+clip's embedding and score it against many later clips with `/v1/clip-pairs` without
+sending the reference audio again. The server stores nothing.
+
+- Available only when the loaded weights include `same_speaker_two_clip`; otherwise the
+  endpoint returns `400 two_clip_unavailable`.
+- Body: `N` clips of 64,000 samples (4 s, 16 kHz mono PCM16 little-endian) concatenated with
+  no separator, `1 <= N <= 32`, so the body is exactly `N * 128000` bytes. Clips should hold
+  speech from a single speaker. Crop or repeat shorter or longer audio to 4 s before sending.
+- Response: `200` with `Content-Type: application/octet-stream`, `N` rows of `E`
+  little-endian float32 values in body order, where `E` is in the `Marimba-Embedding-Size`
+  header (896 for the published weights). `Marimba-Latency-Ms` holds the server-side
+  inference time.
+
+## `POST /v1/clip-pairs`
+
+Scores pairs of embeddings returned by `/v1/clips` with the two-clip readout. It does not
+run the encoder.
+
+- Body: `M` embeddings of `E` little-endian float32 values concatenated, `1 <= M <= 64`.
+- `Marimba-Pairs`: a JSON array of 1 to 256 `[i, j]` pairs of zero-based embedding indices.
+- `Marimba-Language` (optional): `en`, `es` or `pt` selects the published decision threshold.
+- Response:
+
+```json
+{"object": "clip_pair.scores", "model": "marimba", "scores": [0.91, 0.07],
+ "language": "pt", "threshold": 0.227, "same_speaker": [true, false], "latency_ms": 0.2}
+```
+
+`scores` holds one probability per pair, in header order, and does not depend on the order
+inside a pair. `threshold` and `same_speaker` are `null` when no known language is given.
+The existing `same_speaker` task on `/v1/pairs` remains the default speaker-comparison path.
+
+```bash
+curl -sS http://127.0.0.1:8000/v1/clips -H 'Content-Type: application/octet-stream' \
+  --data-binary @clips.pcm -o embeddings.f32
+curl -sS http://127.0.0.1:8000/v1/clip-pairs -H 'Content-Type: application/octet-stream' \
+  -H 'Marimba-Pairs: [[0,1],[0,2]]' -H 'Marimba-Language: pt' --data-binary @embeddings.f32
+```
+
 ## Success response
 
 Status `200`, `Content-Type: application/json`, UTF-8.
@@ -214,8 +257,11 @@ table and the first failure is returned.
 | 401 | `invalid_api_key` | the server has a token and `Authorization` does not match | fix the token |
 | 415 | `unsupported_media_type` | `Content-Type` is not `application/octet-stream` | fix the header |
 | 400 | `invalid_questions` | `Marimba-Questions` is missing, longer than 4096 bytes, not a JSON array, has the wrong number of questions, has an unknown field, task, kind, threshold or `seconds`, or names a task this server cannot answer | fix the request |
-| 413 | `request_too_large` | the body is larger than one window (`/v1/windows`) or 32 windows (`/v1/pairs`) | split the request |
-| 400 | `invalid_audio_length` | the body is empty or not a whole number of 256,000-byte windows | fix the request |
+| 413 | `request_too_large` | the body is larger than one window (`/v1/windows`), 32 windows (`/v1/pairs`), 32 clips (`/v1/clips`) or 64 embeddings (`/v1/clip-pairs`) | split the request |
+| 400 | `invalid_audio_length` | the body is empty or not a whole number of 256,000-byte windows (128,000-byte clips on `/v1/clips`) | fix the request |
+| 400 | `two_clip_unavailable` | `/v1/clips` or `/v1/clip-pairs` on weights without the two-clip readout | use `/v1/pairs` |
+| 400 | `invalid_embeddings` | `/v1/clip-pairs` body is empty, not a whole number of embeddings, above 64 embeddings, or not finite | fix the request |
+| 400 | `invalid_pairs` | `Marimba-Pairs` is missing, not a JSON array of 1 to 256 `[i, j]` integer pairs, or names an index past the body | fix the request |
 | 429 | `rate_limited` | all inference slots are busy (`--max-concurrency`, default 4; see [sizing](hosting.md#sizing-for-streaming-clients)) | retry after a short backoff, or skip this hop |
 | 500 | `server_error` | inference failed; no detail is returned | retry once, then alert |
 

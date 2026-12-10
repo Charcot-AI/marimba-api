@@ -66,6 +66,23 @@ The directory contains each task's safetensors file and
 `probabilities` arrays covering at least 50 windows each. Without the variable,
 the test skips; these fixtures are not distributed with the package.
 
+### Two-clip same-speaker readout
+
+When the weights include `same_speaker_two_clip/`, the model can also compare two separate
+four-second clips. Each clip gets one embedding from the configured encoder layer (mean of
+its native frames, quantized to float16 before float32 pooling), and a logistic readout
+scores the pair from their absolute difference, product and cosine similarity. Because a
+clip is encoded on its own, one embedding can be reused against many clips:
+
+```python
+embeddings = model.embed_clips([reference, first, second])  # 4 s, 16 kHz mono each
+scores = model.score_clip_pairs(embeddings, [(0, 1), (0, 2)])
+threshold = model.two_clip.threshold("en")
+```
+
+The readout configuration, layer and per-language thresholds load from the model repository.
+The eight-second `same_speaker` question stays the default speaker comparison.
+
 ## PII questions
 
 PII questions apply a caller-supplied text detector to the greedy transcript. The package

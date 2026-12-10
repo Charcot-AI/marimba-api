@@ -12,7 +12,15 @@ from fastapi.testclient import TestClient
 from marimba import Question
 from marimba.server import ServerConfig, create_app
 from marimba.testing import FakeMarimba
-from marimba.window_server import MAX_PAIR_WINDOWS, WINDOW_BYTES
+from marimba.window_server import (
+    CLIP_BYTES,
+    MAX_CLIP_EMBEDDINGS,
+    MAX_CLIPS,
+    MAX_PAIR_WINDOWS,
+    WINDOW_BYTES,
+    decode_embeddings,
+    encode_embeddings,
+)
 
 ROOT = Path(__file__).parents[1]
 OCTETS = {"Content-Type": "application/octet-stream"}
@@ -238,3 +246,92 @@ def test_fake_server_follows_the_documented_fixture(client: TestClient) -> None:
     question = [{"task": "same_speaker", "kind": "noul"}]
     answers = post(client, "/v1/pairs", question, a + a + a + b)[1]["decisions"]
     assert [d["value"] for d in answers] == [True, False]
+
+
+def clip_pcm(frequency: float) -> bytes:
+    return pcm(frequency)[:CLIP_BYTES]
+
+
+def test_clip_embeddings_are_sent_once_and_scored_in_many_pairs(client: TestClient) -> None:
+    response = client.post(
+        "/v1/clips", content=clip_pcm(220.0) + clip_pcm(110.0) + clip_pcm(220.0), headers=OCTETS
+    )
+    assert response.status_code == 200
+    assert response.headers["content-type"] == "application/octet-stream"
+    size = int(response.headers["Marimba-Embedding-Size"])
+    assert float(response.headers["Marimba-Latency-Ms"]) >= 0
+    embeddings = decode_embeddings(response.content, size)
+    assert embeddings.shape == (3, size)
+    model = FakeMarimba()
+    clips = [np.frombuffer(clip_pcm(f), dtype="<i2") / 32768.0 for f in (220.0, 110.0, 220.0)]
+    np.testing.assert_array_equal(embeddings, model.embed_clips(clips))
+    pairs = [[0, 1], [0, 2], [1, 2]]
+    scored = client.post(
+        "/v1/clip-pairs",
+        content=encode_embeddings(embeddings),
+        headers={**OCTETS, "Marimba-Pairs": json.dumps(pairs), "Marimba-Language": "pt"},
+    )
+    assert scored.status_code == 200
+    payload = scored.json()
+    assert payload["object"] == "clip_pair.scores"
+    assert payload["scores"] == pytest.approx(list(model.score_clip_pairs(embeddings, pairs)))
+    assert payload["threshold"] == 0.5 and payload["language"] == "pt"
+    assert payload["same_speaker"] == [False, True, False]
+    unknown = client.post(
+        "/v1/clip-pairs",
+        content=encode_embeddings(embeddings),
+        headers={**OCTETS, "Marimba-Pairs": "[[0,1]]", "Marimba-Language": "xx"},
+    ).json()
+    assert unknown["threshold"] is None and unknown["same_speaker"] is None
+
+
+@pytest.mark.parametrize(
+    ("path", "body", "headers", "status", "code"),
+    [
+        ("/v1/clips", b"", {}, 400, "invalid_audio_length"),
+        ("/v1/clips", bytes(CLIP_BYTES + 2), {}, 400, "invalid_audio_length"),
+        ("/v1/clips", bytes(CLIP_BYTES * (MAX_CLIPS + 1)), {}, 413, "request_too_large"),
+        ("/v1/clip-pairs", bytes(4), {"Marimba-Pairs": "[[0,0]]"}, 400, "invalid_embeddings"),
+        ("/v1/clip-pairs", bytes(8), {}, 400, "invalid_pairs"),
+        ("/v1/clip-pairs", bytes(8), {"Marimba-Pairs": "[[0,1]]"}, 400, "invalid_pairs"),
+        ("/v1/clip-pairs", bytes(8), {"Marimba-Pairs": "[[0,true]]"}, 400, "invalid_pairs"),
+        ("/v1/clip-pairs", bytes(8), {"Marimba-Pairs": "[]"}, 400, "invalid_pairs"),
+        (
+            "/v1/clip-pairs",
+            np.array([np.nan, 0], dtype="<f4").tobytes(),
+            {"Marimba-Pairs": "[[0,0]]"},
+            400,
+            "invalid_embeddings",
+        ),
+        (
+            "/v1/clip-pairs",
+            bytes(8 * (MAX_CLIP_EMBEDDINGS + 1)),
+            {"Marimba-Pairs": "[[0,0]]"},
+            413,
+            "request_too_large",
+        ),
+    ],
+)
+def test_clip_request_errors(
+    client: TestClient, path: str, body: bytes, headers: dict[str, str], status: int, code: str
+) -> None:
+    response = client.post(path, content=body, headers={**OCTETS, **headers})
+    assert (response.status_code, response.json()["error"]["code"]) == (status, code)
+
+
+def test_clip_routes_need_the_readout_the_token_and_octets() -> None:
+    class NoReadout(FakeMarimba):
+        @property
+        def two_clip(self) -> Any:
+            return None
+
+    for path in ("/v1/clips", "/v1/clip-pairs"):
+        response = TestClient(create_app(NoReadout())).post(path, content=b"", headers=OCTETS)
+        assert response.json()["error"]["code"] == "two_clip_unavailable"
+    secured = TestClient(create_app(FakeMarimba(), ServerConfig(api_key="synthetic-token")))
+    response = secured.post("/v1/clips", content=clip_pcm(220.0), headers=OCTETS)
+    assert response.status_code == 401
+    response = TestClient(create_app(FakeMarimba())).post(
+        "/v1/clips", content=clip_pcm(220.0), headers={"Content-Type": "audio/wav"}
+    )
+    assert response.status_code == 415

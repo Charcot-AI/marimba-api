@@ -32,6 +32,7 @@ from .language import LANGUAGES
 from .lexical import exact_fraction
 from .readout import pool_layer, predict_readout
 from .runtime import RuntimeInfo
+from .two_clip import TwoClipReadout
 from .weights import ENCODER_REPO, ENCODER_REVISION, load_audio_encoder
 from .windows import DeviceFeatures
 
@@ -181,6 +182,12 @@ class QwenEngine:
         }
         if self.diarization_readouts:
             layers = (*layers, 12)
+        self.two_clip = TwoClipReadout.from_paths(paths)
+        if self.two_clip is not None and (
+            self.two_clip.embedding_size != self.thinker.audio_tower.config.d_model
+            or self.two_clip.layer > len(self.thinker.audio_tower.layers)
+        ):
+            raise ValueError("The two-clip readout does not match this audio encoder")
         self._layers = layers
         self._hooks = [
             self.thinker.audio_tower.layers[layer - 1].register_forward_hook(
@@ -260,18 +267,7 @@ class QwenEngine:
         skips the decoder features.
         """
         tower = self.thinker.audio_tower
-        extractor = self.processor.feature_extractor
-        samples, chunk = len(windows[0]) if windows else 0, tower.n_window * 2
-        frames = samples // extractor.hop_length
-        # The sequential pass attends over a whole window under SDPA; other layouts keep it.
-        if (
-            len(windows) < 2
-            or tower.config._attn_implementation != "sdpa"
-            or any(len(window) != samples for window in windows)
-            or samples % extractor.hop_length
-            or frames % chunk
-            or getattr(extractor, "dither", 0.0) != 0.0
-        ):
+        if len(windows) < 2 or not self._batchable(windows):
             return [self.encode(window) for window in windows]
         # Window readouts name the layers they read; any other question needs the full pass.
         known = bool(tasks) and all(task in _TASK_LAYERS for task in tasks or ())
@@ -280,28 +276,8 @@ class QwenEngine:
             wanted &= {_TASK_LAYERS[task] for task in tasks or ()}
         last = max(wanted) if known and wanted else len(tower.layers)
         with torch.inference_mode():
-            mel = self._log_mel(windows).to(self.asr.model.dtype)
-            batch, bins = mel.shape[:2]
-            chunks = mel.unflatten(2, (-1, chunk)).permute(0, 2, 1, 3).reshape(-1, 1, bins, chunk)
-            if mel.is_cuda:
-                # The convolutions are most of the pass; NHWC is their faster cuDNN layout.
-                if not getattr(self, "_channels_last", False):
-                    for convolution in (tower.conv2d1, tower.conv2d2, tower.conv2d3):
-                        convolution.to(memory_format=torch.channels_last)
-                    self._channels_last = True
-                chunks = chunks.contiguous(memory_format=torch.channels_last)
-            embeds = []
-            for part in chunks.split(tower.conv_chunksize, dim=0):
-                part = F.gelu(tower.conv2d1(part))
-                part = F.gelu(tower.conv2d2(part))
-                embeds.append(F.gelu(tower.conv2d3(part)))
-            embed = torch.cat(embeds, dim=0)
-            count, channels, height, steps = embed.shape
-            embed = tower.conv_out(
-                embed.permute(0, 3, 1, 2).contiguous().view(count, steps, channels * height)
-            )
-            positions = tower.positional_embedding.positional_embedding[:steps]
-            hidden = (embed + positions.to(embed.dtype)).reshape(batch, -1, embed.shape[-1])
+            hidden = self._batched_front(windows)
+            batch = hidden.shape[0]
             captures: dict[int, Any] = {}
             for index, layer in enumerate(tower.layers[:last], 1):
                 hidden = self._batched_layer(layer, hidden)
@@ -320,6 +296,81 @@ class QwenEngine:
             }
             for row in range(batch)
         ]
+
+    def _batchable(self, windows: Sequence[AudioArray]) -> bool:
+        tower = self.thinker.audio_tower
+        extractor = self.processor.feature_extractor
+        samples = len(windows[0]) if windows else 0
+        # The sequential pass attends over a whole window under SDPA; other layouts keep it.
+        return not (
+            not windows
+            or tower.config._attn_implementation != "sdpa"
+            or any(len(window) != samples for window in windows)
+            or samples % extractor.hop_length
+            or (samples // extractor.hop_length) % (tower.n_window * 2)
+            or getattr(extractor, "dither", 0.0) != 0.0
+        )
+
+    def _batched_front(self, windows: Sequence[AudioArray]) -> Any:
+        """Hidden states entering the first transformer layer, one row per window."""
+        tower = self.thinker.audio_tower
+        chunk = tower.n_window * 2
+        mel = self._log_mel(windows).to(self.asr.model.dtype)
+        batch, bins = mel.shape[:2]
+        chunks = mel.unflatten(2, (-1, chunk)).permute(0, 2, 1, 3).reshape(-1, 1, bins, chunk)
+        if mel.is_cuda:
+            # The convolutions are most of the pass; NHWC is their faster cuDNN layout.
+            if not getattr(self, "_channels_last", False):
+                for convolution in (tower.conv2d1, tower.conv2d2, tower.conv2d3):
+                    convolution.to(memory_format=torch.channels_last)
+                self._channels_last = True
+            chunks = chunks.contiguous(memory_format=torch.channels_last)
+        embeds = []
+        for part in chunks.split(tower.conv_chunksize, dim=0):
+            part = F.gelu(tower.conv2d1(part))
+            part = F.gelu(tower.conv2d2(part))
+            embeds.append(F.gelu(tower.conv2d3(part)))
+        embed = torch.cat(embeds, dim=0)
+        count, channels, height, steps = embed.shape
+        embed = tower.conv_out(
+            embed.permute(0, 3, 1, 2).contiguous().view(count, steps, channels * height)
+        )
+        positions = tower.positional_embedding.positional_embedding[:steps]
+        return (embed + positions.to(embed.dtype)).reshape(batch, -1, embed.shape[-1])
+
+    def embed_clips(self, clips: Sequence[AudioArray], layer: int) -> Any:
+        """Mean native frame of ``layer`` for each clip, encoded on its own.
+
+        Frames are rounded to float16 and averaged in float32, as the two-clip readout was
+        trained. Equal-length clips share one tower pass that stops at ``layer``.
+        """
+        tower = self.thinker.audio_tower
+        if not 1 <= layer <= len(tower.layers):
+            raise ValueError(f"The audio tower has no layer {layer}")
+        if not clips:
+            return np.zeros((0, tower.config.d_model), dtype=np.float32)
+        with torch.inference_mode():
+            if self._batchable(clips):
+                hidden = self._batched_front(clips)
+                for block in tower.layers[:layer]:
+                    hidden = self._batched_layer(block, hidden)
+                pooled = hidden.to(torch.float16).float().sum(dim=1) / hidden.shape[1]
+                return pooled.cpu().numpy()
+            return np.stack([self._embed_clip(clip, layer) for clip in clips])
+
+    def _embed_clip(self, clip: AudioArray, layer: int) -> Any:
+        frames: list[Any] = []
+
+        def keep(module: Any, inputs: Any, output: Any) -> None:
+            frames.append(output[0] if isinstance(output, tuple) else output)
+
+        handle = self.thinker.audio_tower.layers[layer - 1].register_forward_hook(keep)
+        try:
+            self.encode(clip)
+        finally:
+            handle.remove()
+        native = frames[0].reshape(-1, frames[0].shape[-1]).to(torch.float16).float()
+        return (native.sum(dim=0) / len(native)).cpu().numpy()
 
     @staticmethod
     def _batched_layer(layer: Any, hidden: Any) -> Any:

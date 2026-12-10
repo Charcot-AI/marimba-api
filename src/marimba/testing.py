@@ -23,6 +23,7 @@ from .decision import Decision
 from .model import Marimba
 from .questions import Question
 from .runtime import RuntimeInfo
+from .two_clip import Embeddings, TwoClipReadout
 from .windows import EncodedWindow, WindowSnapshot
 
 FRAME_SAMPLES = 160
@@ -127,12 +128,47 @@ def _ratio(value: float, scale: float) -> float:
     return value**2 / (value**2 + scale**2)
 
 
+def fake_two_clip_readout() -> TwoClipReadout:
+    """Synthetic two-clip readout over :func:`fake_clip_embedding`: the score falls with the
+    voice distance of the clips and is 0.5 at half the voice scale."""
+    size = 2
+    coef = np.zeros(2 * size + 1, dtype=np.float32)
+    coef[0] = -2.0
+    return TwoClipReadout(
+        layer=1,
+        embedding_size=size,
+        thresholds={"en": 0.5, "es": 0.5, "pt": 0.5},
+        cosine_floor=1e-12,
+        scaler_mean=np.zeros(2 * size + 1, dtype=np.float32),
+        scaler_scale=np.ones(2 * size + 1, dtype=np.float32),
+        coef=coef,
+        intercept=1.0,
+    )
+
+
+def fake_clip_embedding(clip: AudioArray) -> Embeddings:
+    """``[voice / voice scale, 1]`` of a clip, or ``[0, 0]`` when it has too little voice."""
+    value = voice(clip, PART_VOICED_FRAMES)
+    if value is None:
+        return np.zeros(2, dtype=np.float32)
+    return np.array([value / VOICE_SCALE_OCTAVES, 1.0], dtype=np.float32)
+
+
 class FakeMarimba(Marimba):
     def __init__(self, slow_decoder_seconds: float = 0.0) -> None:
         super().__init__(RuntimeInfo("fake", "cpu", "float32"))
         if not np.isfinite(slow_decoder_seconds) or slow_decoder_seconds < 0:
             raise ValueError("Slow decoder delay must be finite and nonnegative")
         self.slow_decoder_seconds = slow_decoder_seconds
+        self._two_clip = fake_two_clip_readout()
+
+    @property
+    def two_clip(self) -> TwoClipReadout:
+        return self._two_clip
+
+    def _embed_clip_batch(self, clips: Sequence[AudioArray]) -> Embeddings:
+        with self._encoder_lock:
+            return np.stack([fake_clip_embedding(clip) for clip in clips])
 
     def _encode_snapshot(self, snapshot: WindowSnapshot) -> EncodedWindow:
         if not snapshot.mask.any():

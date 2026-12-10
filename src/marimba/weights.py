@@ -9,13 +9,22 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 from huggingface_hub import HfApi, hf_hub_download, snapshot_download
+from huggingface_hub.errors import EntryNotFoundError
 
 ENCODER_REPO = "Qwen/Qwen3-ASR-0.6B"
 ENCODER_REVISION = "5eb144179a02acc5e5ba31e748d22b0cf3e303b0"
 DEFAULT_MODEL_REPO = "charcot-ai/marimba"
-DEFAULT_MODEL_REVISION = "ad374b4e61202c8425d1b3b2766bef985b01df45"
+DEFAULT_MODEL_REVISION = "a7607856609f5b8942d60750809ed6323abff97d"
 AUDIO_TOWER_PREFIX = "thinker.audio_tower."
 _ENCODER_FILES = ("model.safetensors", "config.json", "preprocessor_config.json")
+TWO_CLIP_CONFIG = "same_speaker_two_clip/config.json"
+
+
+def _safe(name: str) -> str:
+    relative = PurePosixPath(name)
+    if relative.is_absolute() or ".." in relative.parts:
+        raise ValueError("Unsafe model artifact path")
+    return name
 
 
 def load_manifest(repo: str, revision: str | None) -> tuple[dict[str, Any], dict[str, Path]]:
@@ -33,15 +42,27 @@ def load_manifest(repo: str, revision: str | None) -> tuple[dict[str, Any], dict
     paths = {}
     for lane in manifest["lanes"].values():
         for name, metadata in lane.get("files", {}).items():
-            relative = PurePosixPath(name)
-            if relative.is_absolute() or ".." in relative.parts:
-                raise ValueError("Unsafe model artifact path")
-            path = Path(hf_hub_download(repo, name, revision=resolved))
+            path = Path(hf_hub_download(repo, _safe(name), revision=resolved))
             if hashlib.sha256(path.read_bytes()).hexdigest() != metadata["sha256"]:
                 raise ValueError(f"SHA256 mismatch for model artifact {name}")
             paths[name] = path
+    paths.update(_two_clip_files(repo, resolved))
     manifest["resolved_revision"] = resolved
     return manifest, paths
+
+
+def _two_clip_files(repo: str, revision: str) -> dict[str, Path]:
+    """The optional two-clip readout files; empty when the revision does not ship them."""
+    try:
+        config = Path(hf_hub_download(repo, TWO_CLIP_CONFIG, revision=revision))
+    except EntryNotFoundError:
+        return {}
+    name = json.loads(config.read_text()).get("readout", {}).get("file")
+    if not isinstance(name, str) or "/" in name:
+        raise ValueError("The two-clip readout config names no weights file")
+    weights = _safe(str(PurePosixPath(TWO_CLIP_CONFIG).parent / name))
+    weights_path = Path(hf_hub_download(repo, weights, revision=revision))
+    return {TWO_CLIP_CONFIG: config, weights: weights_path}
 
 
 def audio_tower_tensors(checkpoint: Path) -> dict[str, Any]:
