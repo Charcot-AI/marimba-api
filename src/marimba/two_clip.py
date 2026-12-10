@@ -157,7 +157,10 @@ class TwoClipReadout:
 
 def clip_audio(clip: npt.ArrayLike) -> npt.NDArray[np.float32]:
     """One four-second 16 kHz mono clip as float32, or ValueError."""
-    array = np.asarray(clip, dtype=np.float32)
+    array = np.asarray(clip)
+    if array.dtype == np.int16:
+        array = array / np.float32(32768.0)
+    array = np.asarray(array, dtype=np.float32)
     if array.shape != (CLIP_SAMPLES,) or not np.isfinite(array).all():
         raise ValueError(f"Each clip is exactly {CLIP_SAMPLES} finite samples (4 s at 16 kHz)")
     return array

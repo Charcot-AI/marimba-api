@@ -131,6 +131,8 @@ def test_pooling_rounds_frames_to_float16_and_averages_in_float32():
 
 def test_clips_must_be_four_seconds():
     assert clip_audio(np.zeros(CLIP_SAMPLES)).dtype == np.float32
+    pcm = np.full(CLIP_SAMPLES, -16384, dtype=np.int16)
+    np.testing.assert_array_equal(clip_audio(pcm), np.full(CLIP_SAMPLES, -0.5, dtype=np.float32))
     for clip in (np.zeros(CLIP_SAMPLES - 1), np.full(CLIP_SAMPLES, np.inf)):
         with pytest.raises(ValueError, match="4 s"):
             clip_audio(clip)
