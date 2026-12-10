@@ -350,7 +350,8 @@ class QwenEngine:
         if not clips:
             return np.zeros((0, tower.config.d_model), dtype=np.float32)
         with torch.inference_mode():
-            if self._batchable(clips):
+            # One clip takes the reference path, as one window does in encode_batch.
+            if len(clips) > 1 and self._batchable(clips):
                 hidden = self._batched_front(clips)
                 for block in tower.layers[:layer]:
                     hidden = self._batched_layer(block, hidden)
